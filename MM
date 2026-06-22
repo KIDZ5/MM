@@ -1,0 +1,667 @@
+using Microsoft.Win32;
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+
+namespace AegisClear
+{
+    public partial class MainWindow : Window
+    {
+        // ============================================================
+        // Win32
+        // ============================================================
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, string? pvParam, uint fWinIni);
+        private const uint SPI_SETDESKWALLPAPER = 0x0014;
+        private const uint SPIF_UPDATEINIFILE = 0x01;
+        private const uint SPIF_SENDWININICHANGE = 0x02;
+
+        // ============================================================
+        // State
+        // ============================================================
+        private bool isThai = false;
+        private bool isProtectionEngaged = false;
+
+        private readonly string desktopPath = @"Control Panel\Desktop";
+        private readonly string sppPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform\Activation";
+        private readonly string notificationPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.SecurityAndMaintenance";
+        private readonly string servicePath = @"SYSTEM\CurrentControlSet\Services\sppsvc";
+
+        private readonly string logDir;
+        private readonly string logFile;
+
+        public ObservableCollection<LogEntry> Logs { get; } = new();
+
+        public MainWindow()
+        {
+            InitializeComponent();
+            // เปลี่ยนจาก Path.Combine เป็น System.IO.Path.Combine
+            logDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KIDz_AEGIS");
+            logFile = System.IO.Path.Combine(logDir, "activity.log");
+            Directory.CreateDirectory(logDir);
+            LogList.ItemsSource = Logs;
+        }
+
+        // ============================================================
+        // Lifecycle
+        // ============================================================
+        private void Window_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (!IsAdministrator())
+            {
+                MessageBox.Show(
+                    "This program requires Administrator privileges to modify system registries and services.\nPlease right-click and 'Run as Administrator'.",
+                    "Administrator Required", MessageBoxButton.OK, MessageBoxImage.Warning);
+                Application.Current.Shutdown();
+                return;
+            }
+
+            UpdateLanguage();
+            Refresh();
+            AddLog("ℹ", "Application started", $"User: {Environment.UserName} · Machine: {Environment.MachineName}");
+        }
+
+        private bool IsAdministrator()
+        {
+            var identity = WindowsIdentity.GetCurrent();
+            var principal = new WindowsPrincipal(identity);
+            return principal.IsInRole(WindowsBuiltInRole.Administrator);
+        }
+
+        // ============================================================
+        // Navigation
+        // ============================================================
+        private void Nav_Click(object sender, RoutedEventArgs e)
+        {
+            ViewDashboard.Visibility = NavDashboard.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            ViewStatus.Visibility = NavStatus.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            ViewTools.Visibility = NavTools.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            ViewActivity.Visibility = NavActivity.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            ViewLegal.Visibility = NavLegal.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            ViewSettings.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // ============================================================
+        // CORE — OMEGA LOCK
+        // ============================================================
+        private bool EnforceOmegaLock()
+        {
+            try
+            {
+                using (RegistryKey? key = Registry.CurrentUser.CreateSubKey(desktopPath, true))
+                    key?.SetValue("PaintDesktopVersion", 0, RegistryValueKind.DWord);
+
+                using (RegistryKey? key = Registry.CurrentUser.CreateSubKey(notificationPath, true))
+                    key?.SetValue("Enabled", 0, RegistryValueKind.DWord);
+
+                using (RegistryKey? key = Registry.LocalMachine.OpenSubKey(sppPath,
+                    RegistryKeyPermissionCheck.ReadWriteSubTree,
+                    RegistryRights.ChangePermissions | RegistryRights.WriteKey | RegistryRights.ReadKey))
+                {
+                    if (key != null)
+                    {
+                        key.SetValue("Manual", 1, RegistryValueKind.DWord);
+                        key.SetValue("NotificationDisabled", 1, RegistryValueKind.DWord);
+
+                        RegistrySecurity sec = key.GetAccessControl();
+                        var sid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                        var deny = new RegistryAccessRule(sid, RegistryRights.SetValue,
+                            InheritanceFlags.None, PropagationFlags.None, AccessControlType.Deny);
+                        sec.RemoveAccessRule(deny);
+                        sec.AddAccessRule(deny);
+                        key.SetAccessControl(sec);
+                    }
+                }
+
+                using (RegistryKey? key = Registry.LocalMachine.OpenSubKey(servicePath, true))
+                    key?.SetValue("Start", 4, RegistryValueKind.DWord); // Disabled
+
+                AddLog("✓", "Omega Lock engaged", "ACL frozen · sppsvc disabled · notifications muted");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                AddLog("✕", "Omega Lock failed", ex.Message);
+                MessageBox.Show($"OMEGA PROTOCOL FAILED:\n{ex.Message}", "Critical Security Error",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return false;
+            }
+        }
+
+        private bool ReleaseOmegaLock()
+        {
+            try
+            {
+                using (RegistryKey? key = Registry.LocalMachine.OpenSubKey(sppPath,
+                    RegistryKeyPermissionCheck.ReadWriteSubTree,
+                    RegistryRights.ChangePermissions | RegistryRights.WriteKey | RegistryRights.ReadKey))
+                {
+                    if (key != null)
+                    {
+                        RegistrySecurity sec = key.GetAccessControl();
+                        var sid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                        var deny = new RegistryAccessRule(sid, RegistryRights.SetValue,
+                            InheritanceFlags.None, PropagationFlags.None, AccessControlType.Deny);
+                        sec.RemoveAccessRule(deny);
+                        key.SetAccessControl(sec);
+
+                        key.DeleteValue("Manual", false);
+                        key.DeleteValue("NotificationDisabled", false);
+                    }
+                }
+
+                using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(desktopPath, true))
+                    key?.DeleteValue("PaintDesktopVersion", false);
+
+                using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(notificationPath, true))
+                    key?.DeleteValue("Enabled", false);
+
+                using (RegistryKey? key = Registry.LocalMachine.OpenSubKey(servicePath, true))
+                    key?.SetValue("Start", 2, RegistryValueKind.DWord); // Automatic
+
+                AddLog("✓", "Factory defaults restored", "All AEGIS changes reverted");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                AddLog("✕", "Restore failed", ex.Message);
+                MessageBox.Show($"RESTORE FAILED:\n{ex.Message}", "System Error",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return false;
+            }
+        }
+
+        // ============================================================
+        // Status detection
+        // ============================================================
+        private struct CheckItem
+        {
+            public string Name;
+            public string Detail;
+            public bool Ok;
+        }
+
+        private List<CheckItem> ProbeAll()
+        {
+            var list = new List<CheckItem>();
+
+            // SPP ACL freeze
+            bool sppManual = false, sppNotifDisabled = false;
+            try
+            {
+                using var k = Registry.LocalMachine.OpenSubKey(sppPath);
+                sppManual = k?.GetValue("Manual") is int m && m == 1;
+                sppNotifDisabled = k?.GetValue("NotificationDisabled") is int nd && nd == 1;
+            }
+            catch { }
+
+            // sppsvc disabled
+            bool svcDisabled = false;
+            try
+            {
+                using var k = Registry.LocalMachine.OpenSubKey(servicePath);
+                svcDisabled = k?.GetValue("Start") is int s && s == 4;
+            }
+            catch { }
+
+            // Notifications muted
+            bool notifMuted = false;
+            try
+            {
+                using var k = Registry.CurrentUser.OpenSubKey(notificationPath);
+                notifMuted = k?.GetValue("Enabled") is int en && en == 0;
+            }
+            catch { }
+
+            // Desktop paint version (watermark hide hint)
+            bool desktopOk = false;
+            try
+            {
+                using var k = Registry.CurrentUser.OpenSubKey(desktopPath);
+                desktopOk = k?.GetValue("PaintDesktopVersion") is int p && p == 0;
+            }
+            catch { }
+
+            list.Add(new CheckItem { Name = isThai ? "แช่แข็งสิทธิ์ ACL (SPP)" : "ACL Freeze (SPP)", Detail = isThai ? "ป้องกัน Windows เปิดสิทธิ์กลับ" : "Prevents Windows from rewriting permissions", Ok = sppManual });
+            list.Add(new CheckItem { Name = isThai ? "ปิดการแจ้งเตือน SPP" : "SPP Notifications", Detail = isThai ? "ปิดป็อปอัพ activation" : "Suppresses activation popups", Ok = sppNotifDisabled });
+            list.Add(new CheckItem { Name = isThai ? "ปิด Service sppsvc" : "sppsvc Service", Detail = isThai ? "ปิดตาย Service เพื่อหยุดการตรวจสอบ" : "Disabled to halt periodic checks", Ok = svcDisabled });
+            list.Add(new CheckItem { Name = isThai ? "ปิดการแจ้งเตือนระบบ" : "Security &amp; Maintenance Toasts", Detail = isThai ? "ไม่มี toast รบกวน" : "No nag toasts", Ok = notifMuted });
+            list.Add(new CheckItem { Name = isThai ? "ซ่อนเวอร์ชันบนเดสก์ท็อป" : "Hide Desktop Watermark", Detail = isThai ? "PaintDesktopVersion = 0" : "PaintDesktopVersion = 0", Ok = desktopOk });
+
+            return list;
+        }
+
+        private void Refresh()
+        {
+            var checks = ProbeAll();
+            int ok = checks.FindAll(c => c.Ok).Count;
+            int total = checks.Count;
+            isProtectionEngaged = ok == total;
+
+            int score = (int)Math.Round(100.0 * ok / Math.Max(1, total));
+            TxtScore.Text = (isThai ? "คะแนน: " : "Score: ") + score + " / 100";
+            TxtLastCheck.Text = (isThai ? "ตรวจล่าสุด: " : "Last check: ") + DateTime.Now.ToString("HH:mm:ss");
+
+            UpdateStatusUI();
+            RebuildStatusList(checks);
+            SetBar(isProtectionEngaged
+                ? (isThai ? "ระบบป้องกันทำงานอยู่" : "Protection active")
+                : (isThai ? "ระบบยังเปิดช่องโหว่" : "System vulnerable"),
+                isProtectionEngaged ? Brushes.LimeGreen : new SolidColorBrush(Color.FromRgb(0xFF, 0xB5, 0x47)));
+            TxtBarRight.Text = (isThai ? "ผู้ใช้งาน: " : "User: ") + Environment.UserName + "  ·  " + DateTime.Now.ToString("yyyy-MM-dd");
+        }
+
+        private void RebuildStatusList(List<CheckItem> items)
+        {
+            StatusList.Children.Clear();
+            foreach (var c in items)
+            {
+                var row = new Border
+                {
+                    Padding = new Thickness(14),
+                    Margin = new Thickness(0, 0, 0, 8),
+                    Background = new SolidColorBrush(Color.FromRgb(0x0E, 0x17, 0x30)),
+                    CornerRadius = new CornerRadius(10),
+                    BorderBrush = new SolidColorBrush(Color.FromRgb(0x16, 0x20, 0x3A)),
+                    BorderThickness = new Thickness(1)
+                };
+
+                var g = new Grid();
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var dot = new Ellipse
+                {
+                    Width = 10,
+                    Height = 10,
+                    Margin = new Thickness(0, 0, 14, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Fill = c.Ok ? new SolidColorBrush(Color.FromRgb(0x3D, 0xDC, 0x97)) : new SolidColorBrush(Color.FromRgb(0xFF, 0x55, 0x77))
+                };
+                Grid.SetColumn(dot, 0);
+                g.Children.Add(dot);
+
+                var sp = new StackPanel();
+                sp.Children.Add(new TextBlock { Text = c.Name, Foreground = Brushes.White, FontSize = 13, FontWeight = FontWeights.SemiBold });
+                sp.Children.Add(new TextBlock { Text = c.Detail, Foreground = new SolidColorBrush(Color.FromRgb(0x9B, 0xA8, 0xC4)), FontSize = 11, Margin = new Thickness(0, 2, 0, 0) });
+                Grid.SetColumn(sp, 1);
+                g.Children.Add(sp);
+
+                var chip = new Border
+                {
+                    Background = c.Ok ? new SolidColorBrush(Color.FromArgb(0x33, 0x3D, 0xDC, 0x97))
+                                       : new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0x55, 0x77)),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(10, 4, 10, 4),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                chip.Child = new TextBlock
+                {
+                    Text = c.Ok ? (isThai ? "พร้อม" : "OK") : (isThai ? "เสี่ยง" : "AT RISK"),
+                    Foreground = c.Ok ? new SolidColorBrush(Color.FromRgb(0x3D, 0xDC, 0x97)) : new SolidColorBrush(Color.FromRgb(0xFF, 0x55, 0x77)),
+                    FontSize = 11,
+                    FontWeight = FontWeights.Bold
+                };
+                Grid.SetColumn(chip, 2);
+                g.Children.Add(chip);
+
+                row.Child = g;
+                StatusList.Children.Add(row);
+            }
+        }
+
+        private void UpdateStatusUI()
+        {
+            var cyan = new SolidColorBrush(Color.FromRgb(0x00, 0xE5, 0xFF));
+            var red = new SolidColorBrush(Color.FromRgb(0xFF, 0x55, 0x77));
+            var green = new SolidColorBrush(Color.FromRgb(0x3D, 0xDC, 0x97));
+            var amber = new SolidColorBrush(Color.FromRgb(0xFF, 0xB5, 0x47));
+            var white = new SolidColorBrush(Colors.White);
+
+            if (isProtectionEngaged)
+            {
+                TxtStatusMain.Text = isThai ? "OMEGA LOCK พร้อมใช้งาน" : "OMEGA LOCK ENGAGED";
+                TxtStatusMain.Foreground = white;
+                TxtStatusDesc.Text = isThai ? "ลายน้ำถูกตัดออก สิทธิ์ ACL ถูกแช่แข็ง และ Service ถูกปิด" : "Watermarks suppressed · ACL frozen · services terminated.";
+                TxtStatusDesc.Foreground = green;
+
+                TxtKpi1Val.Text = isThai ? "ล็อก" : "FROZEN";
+                TxtKpi1Val.Foreground = green;
+                TxtKpi2Val.Text = isThai ? "ปิดตาย" : "DISABLED";
+                TxtKpi2Val.Foreground = green;
+                TxtKpi3Val.Text = isThai ? "ปิด" : "MUTED";
+                TxtKpi3Val.Foreground = green;
+            }
+            else
+            {
+                TxtStatusMain.Text = isThai ? "รอคำสั่งยืนยัน" : "AWAITING COMMAND";
+                TxtStatusMain.Foreground = white;
+                TxtStatusDesc.Text = isThai ? "ระบบยังมีความเสี่ยง ลายน้ำสามารถปรากฏได้" : "System is vulnerable. Watermarks may appear.";
+                TxtStatusDesc.Foreground = red;
+
+                TxtKpi1Val.Text = isThai ? "ปลดล็อก" : "UNLOCKED"; TxtKpi1Val.Foreground = red;
+                TxtKpi2Val.Text = isThai ? "ทำงาน" : "ACTIVE"; TxtKpi2Val.Foreground = red;
+                TxtKpi3Val.Text = isThai ? "เปิด" : "ENABLED"; TxtKpi3Val.Foreground = amber;
+            }
+        }
+
+        // ============================================================
+        // Button handlers
+        // ============================================================
+        private void BtnApply_Click(object sender, RoutedEventArgs e)
+        {
+            if (ChkConfirm?.IsChecked == true)
+            {
+                var r = MessageBox.Show(
+                    isThai ? "ยืนยันการเปิดใช้งาน OMEGA LOCK?\nระบบจะปิด Service ของ Windows และแช่แข็งสิทธิ์ Registry"
+                           : "Engage OMEGA LOCK?\nThis disables a Windows service and freezes registry permissions.",
+                    "Confirm", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (r != MessageBoxResult.Yes) return;
+            }
+            if (EnforceOmegaLock())
+            {
+                MessageBox.Show(isThai ? "เปิดใช้งานระบบป้องกันสำเร็จ" : "Omega Lock engaged.", "Success",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                if (ChkAutoExplorer?.IsChecked == true) RestartExplorer();
+                Refresh();
+            }
+        }
+
+        private void BtnRestore_Click(object sender, RoutedEventArgs e)
+        {
+            if (ChkConfirm?.IsChecked == true)
+            {
+                var r = MessageBox.Show(
+                    isThai ? "ต้องการคืนค่าโรงงานหรือไม่?\nระบบจะเปิด Service กลับและคืนสิทธิ์ ACL ทั้งหมด"
+                           : "Restore factory defaults?\nThis re-enables the Windows service and unfreezes ACL.",
+                    "Confirm Restore", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (r != MessageBoxResult.Yes) return;
+            }
+            if (ReleaseOmegaLock())
+            {
+                MessageBox.Show(isThai ? "คืนค่าโรงงานสำเร็จ" : "Factory defaults restored.", "Restored",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                if (ChkAutoExplorer?.IsChecked == true) RestartExplorer();
+                Refresh();
+            }
+        }
+
+        private void BtnRestartExplorer_Click(object sender, RoutedEventArgs e)
+        {
+            RestartExplorer();
+            AddLog("✨", "Explorer refreshed", "explorer.exe restarted");
+            SetBar(isThai ? "รีเฟรช Explorer แล้ว" : "Explorer refreshed", new SolidColorBrush(Color.FromRgb(0x00, 0xE5, 0xFF)));
+        }
+
+        private void BtnReboot_Click(object sender, RoutedEventArgs e)
+        {
+            var r = MessageBox.Show(
+                isThai ? "รีสตาร์ทระบบใน 15 วินาทีหรือไม่?" : "Schedule system reboot in 15 seconds?",
+                "Reboot", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (r == MessageBoxResult.Yes)
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 15 /c \"KIDz AEGIS: applying changes\"") { CreateNoWindow = true, UseShellExecute = false });
+                    AddLog("⚡", "Reboot scheduled", "shutdown /r /t 15");
+                    SetBar(isThai ? "กำหนดการรีบูตในอีก 15 วินาที" : "Reboot scheduled in 15s", new SolidColorBrush(Color.FromRgb(0xFF, 0xB5, 0x47)));
+                }
+                catch (Exception ex) { AddLog("✕", "Reboot failed", ex.Message); }
+            }
+        }
+
+        private void BtnAbortShutdown_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("shutdown.exe", "/a") { CreateNoWindow = true, UseShellExecute = false });
+                AddLog("✖", "Shutdown aborted", "shutdown /a");
+                SetBar(isThai ? "ยกเลิกการรีบูตแล้ว" : "Pending reboot cancelled", new SolidColorBrush(Color.FromRgb(0x3D, 0xDC, 0x97)));
+            }
+            catch (Exception ex) { AddLog("✕", "Abort failed", ex.Message); }
+        }
+
+        private void BtnRefresh_Click(object sender, RoutedEventArgs e)
+        {
+            Refresh();
+            AddLog("↻", "System re-scanned", "Status refreshed");
+        }
+
+        private void BtnExport_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                // เปลี่ยนจาก Path.Combine เป็น System.IO.Path.Combine
+                var path = System.IO.Path.Combine(logDir, $"snapshot_{DateTime.Now:yyyyMMdd_HHmmss}.reg");
+                var sb = new StringBuilder();
+                sb.AppendLine("Windows Registry Editor Version 5.00");
+                sb.AppendLine();
+                ExportKey(sb, Registry.LocalMachine, sppPath);
+                ExportKey(sb, Registry.LocalMachine, servicePath);
+                ExportKey(sb, Registry.CurrentUser, notificationPath);
+                ExportKey(sb, Registry.CurrentUser, desktopPath);
+                File.WriteAllText(path, sb.ToString(), Encoding.Unicode);
+                AddLog("⬇", "Snapshot exported", path);
+                MessageBox.Show(path, isThai ? "ส่งออกสำเร็จ" : "Snapshot saved", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                AddLog("✕", "Export failed", ex.Message);
+                MessageBox.Show(ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void ExportKey(StringBuilder sb, RegistryKey root, string path)
+        {
+            try
+            {
+                using var k = root.OpenSubKey(path);
+                if (k == null) return;
+                sb.AppendLine($"[{root.Name}\\{path}]");
+                foreach (var name in k.GetValueNames())
+                {
+                    var val = k.GetValue(name);
+                    sb.AppendLine($"\"{name}\"=dword:{Convert.ToInt32(val ?? 0):x8}");
+                }
+                sb.AppendLine();
+            }
+            catch { }
+        }
+
+        private void BtnOpenLog_Click(object sender, RoutedEventArgs e)
+        {
+            try { Process.Start(new ProcessStartInfo("explorer.exe", logDir) { UseShellExecute = true }); }
+            catch (Exception ex) { MessageBox.Show(ex.Message); }
+        }
+
+        private void BtnClearLog_Click(object sender, RoutedEventArgs e)
+        {
+            Logs.Clear();
+            AddLog("🗑", "Log cleared", "");
+        }
+
+        private void BtnExportLog_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                // เปลี่ยนจาก Path.Combine เป็น System.IO.Path.Combine
+                var path = System.IO.Path.Combine(logDir, $"log_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
+                var sb = new StringBuilder();
+                foreach (var l in Logs) sb.AppendLine($"{l.Time}\t{l.Icon}\t{l.Title}\t{l.Detail}");
+                File.WriteAllText(path, sb.ToString(), Encoding.UTF8);
+                MessageBox.Show(path, isThai ? "บันทึกบันทึกแล้ว" : "Log exported", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex) { MessageBox.Show(ex.Message); }
+        }
+
+        // ============================================================
+        // Helpers
+        // ============================================================
+        private void RestartExplorer()
+        {
+            try
+            {
+                SystemParametersInfo(SPI_SETDESKWALLPAPER, 0, null, SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE);
+                foreach (var p in Process.GetProcessesByName("explorer")) { try { p.Kill(); } catch { } }
+            }
+            catch { }
+        }
+
+        private void AddLog(string icon, string title, string detail)
+        {
+            var entry = new LogEntry { Icon = icon, Title = title, Detail = detail, Time = DateTime.Now.ToString("HH:mm:ss") };
+            Logs.Insert(0, entry);
+            try { File.AppendAllText(logFile, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}\t{icon}\t{title}\t{detail}{Environment.NewLine}"); } catch { }
+        }
+
+        private void SetBar(string text, Brush dot)
+        {
+            TxtBar.Text = text;
+            StatusDot.Fill = dot;
+        }
+
+        // ============================================================
+        // Language toggle
+        // ============================================================
+        private void BtnLang_Click(object sender, RoutedEventArgs e)
+        {
+            isThai = !isThai;
+            UpdateLanguage();
+            Refresh();
+        }
+
+        private void UpdateLanguage()
+        {
+            // Sidebar
+            TxtSubtitle.Text = isThai ? "ไททัน อิดิชัน" : "TITAN EDITION";
+            TxtNavSection.Text = isThai ? "หน้าหลัก" : "WORKSPACE";
+            TxtNavSection2.Text = isThai ? "เกี่ยวกับ" : "ABOUT";
+            NavDashboard.Content = isThai ? "ภาพรวมความปลอดภัย" : "Security Dashboard";
+            NavStatus.Content = isThai ? "สถานะระบบ" : "System Status";
+            NavTools.Content = isThai ? "เครื่องมือ & กู้คืน" : "Tools & Recovery";
+            NavActivity.Content = isThai ? "บันทึกกิจกรรม" : "Activity Log";
+            NavLegal.Content = isThai ? "ข้อตกลง & นโยบาย" : "Legal & Compliance";
+            NavSettings.Content = isThai ? "ตั้งค่า" : "Settings";
+
+            // Admin chip
+            TxtAdminChip.Text = isThai ? "ผู้ดูแลระบบ" : "Administrator";
+
+            // Dashboard
+            TxtDashHead.Text = isThai ? "ภาพรวมระบบป้องกัน" : "Protection Overview";
+            TxtDashSub.Text = isThai ? "สถานะเรียลไทม์ของระบบแช่แข็งสิทธิ์และ Service ของ Windows" : "Real-time status of the ACL freezing engine and SPP services.";
+            TxtPanelHead.Text = isThai ? "ปฏิบัติการระบบ" : "SYSTEM OPERATIONS";
+            BtnApply.Content = isThai ? "🛡  เปิดใช้งาน OMEGA LOCK" : "🛡  ENGAGE OMEGA LOCK";
+            BtnRestore.Content = isThai ? "🔄  คืนค่าโรงงาน" : "🔄  RESTORE FACTORY DEFAULTS";
+            BtnRestartExplorer.Content = isThai ? "✨  รีเฟรช Explorer" : "✨  REFRESH EXPLORER UI";
+            BtnReboot.Content = isThai ? "⚡  รีสตาร์ทระบบ" : "⚡  REBOOT SYSTEM";
+            BtnRefresh.Content = isThai ? "↻  รีเฟรช" : "↻  Refresh";
+
+            TxtKpi1Label.Text = isThai ? "การแช่แข็งสิทธิ์ ACL" : "ACL FREEZE";
+            TxtKpi1Sub.Text = isThai ? "สิทธิ์ Registry แก้ไขได้" : "Registry permissions writable";
+            TxtKpi2Label.Text = isThai ? "Service SPP" : "SPP SERVICE";
+            TxtKpi2Sub.Text = isThai ? "sppsvc พร้อมเริ่ม" : "sppsvc allowed to start";
+            TxtKpi3Label.Text = isThai ? "การแจ้งเตือน" : "NOTIFICATIONS";
+            TxtKpi3Sub.Text = isThai ? "Toast ยังไม่ถูกปิด" : "Security toasts not muted";
+
+            // Status page
+            TxtStatHead.Text = isThai ? "สถานะระบบ" : "System Status";
+            TxtStatSub.Text = isThai ? "รายละเอียดสถานะของ Registry, Service และลายน้ำ" : "Detailed registry, service, and watermark state.";
+            BtnRecheck.Content = isThai ? "↻  สแกนใหม่" : "↻  RE-SCAN SYSTEM";
+
+            // Tools
+            TxtToolsHead.Text = isThai ? "เครื่องมือ & กู้คืน" : "Tools & Recovery";
+            TxtToolsSub.Text = isThai ? "ซ่อม รีเซ็ต และดูแลรักษาระบบ" : "Repair, reset, and maintenance utilities.";
+            TxtTool1H.Text = isThai ? "รีเฟรช Explorer" : "Refresh Explorer UI";
+            TxtTool1D.Text = isThai ? "รีสตาร์ท explorer.exe เพื่อวาดเดสก์ท็อปใหม่และล้างลายน้ำที่ค้าง" : "Restart explorer.exe to redraw the desktop and clear stale watermark layers.";
+            BtnTool1.Content = isThai ? "✨ รีเฟรช" : "✨ Refresh";
+            TxtTool2H.Text = isThai ? "รีสตาร์ทระบบ" : "Reboot System";
+            TxtTool2D.Text = isThai ? "รีสตาร์ท Windows เพื่อบังคับใช้ค่า Omega Lock อย่างสมบูรณ์" : "Restart Windows to fully apply the Omega Lock configuration.";
+            BtnTool2.Content = isThai ? "⚡ รีบูตเลย" : "⚡ Reboot Now";
+            TxtTool3H.Text = isThai ? "คืนค่าโรงงาน" : "Factory Reset";
+            TxtTool3D.Text = isThai ? "ย้อนคืนทุกการเปลี่ยนแปลงของ AEGIS: ปลดล็อก ACL, เปิด sppsvc, คืนการแจ้งเตือน" : "Revert every change made by AEGIS: unfreeze ACL, re-enable sppsvc, restore notifications.";
+            BtnTool3.Content = isThai ? "🔄 คืนค่าเริ่มต้น" : "🔄 Restore Defaults";
+            TxtTool4H.Text = isThai ? "ยกเลิกการรีบูตที่ค้างอยู่" : "Cancel Pending Reboot";
+            TxtTool4D.Text = isThai ? "ยกเลิกการปิด/รีสตาร์ทระบบที่ตั้งเวลาไว้" : "Abort any system shutdown scheduled by this app.";
+            BtnTool4.Content = isThai ? "✖ ยกเลิก Shutdown" : "✖ Cancel Shutdown";
+            TxtBackupH.Text = isThai ? "สำรองและคืนค่า" : "Backup & Restore Configuration";
+            TxtBackupD.Text = isThai ? "ส่งออกสถานะ Registry ปัจจุบันเป็น .reg หรือเปิดโฟลเดอร์ log" : "Export current registry state to a .reg file, or open the log folder.";
+            BtnExport.Content = isThai ? "⬇ ส่งออก Snapshot" : "⬇ Export Snapshot";
+            BtnOpenLog.Content = isThai ? "📂 เปิดโฟลเดอร์ Log" : "📂 Open Log Folder";
+
+            // Activity
+            TxtLogHead.Text = isThai ? "บันทึกกิจกรรม" : "Activity Log";
+            TxtLogSub.Text = isThai ? "ทุกการดำเนินการ ทั้งสำเร็จและล้มเหลว ถูกบันทึกที่นี่" : "Every operation, success and failure, recorded here.";
+            BtnClearLog.Content = isThai ? "🗑 ล้างบันทึก" : "🗑 Clear Log";
+            BtnExportLog.Content = isThai ? "⬇ ส่งออกไฟล์" : "⬇ Export to file";
+
+            // Legal
+            TxtLegalHeader.Text = isThai ? "ข้อตกลงและกฎหมาย" : "Legal & Compliance";
+            TxtLegalSub.Text = isThai ? "นโยบายความเป็นส่วนตัว · ข้อกำหนดการใช้ · DMCA · EULA" : "Privacy Policy · Terms of Service · DMCA · EULA";
+
+            TxtPrivacyTitle.Text = isThai ? "1. นโยบายความเป็นส่วนตัว" : "1. Privacy Policy";
+            TxtPrivacyBody.Text = isThai
+                ? "KIDz AEGIS ทำงานแบบออฟไลน์ 100% เป็นซอฟต์แวร์ดูแลระบบในเครื่อง เราไม่เก็บ ไม่ติดตาม ไม่ส่งข้อมูล telemetry, ข้อมูลส่วนตัว หรือสเปคเครื่องของคุณไปยังเซิร์ฟเวอร์ใดๆ ทั้งสิ้น log ถูกเก็บไว้เฉพาะในเครื่องของคุณที่ %LocalAppData%\\KIDz_AEGIS เท่านั้น"
+                : "KIDz AEGIS operates strictly offline as a local system utility. We do not collect, track, store, or transmit any telemetry, personal identification data, or hardware information to any external servers. Logs are stored locally only, at %LocalAppData%\\KIDz_AEGIS.";
+
+            TxtTOSTitle.Text = isThai ? "2. ข้อกำหนดการใช้บริการ" : "2. Terms of Service";
+            TxtTOSBody.Text = isThai
+                ? "การใช้ฟังก์ชัน 'OMEGA LOCK' ถือว่าคุณอนุญาตให้โปรแกรมแก้ไขสิทธิ์ Access Control List (ACL) ของ Registry ระดับลึก และปิด Service ของ Windows (sppsvc) ผู้พัฒนา (KIDz) ให้บริการเครื่องมือนี้ 'ตามสภาพที่เป็นอยู่' โดยไม่รับประกันใดๆ ผู้ใช้รับผิดชอบความเสี่ยงในการแก้ไขระบบเอง ปุ่ม 'คืนค่าโรงงาน' มีไว้สำหรับย้อนคืนการเปลี่ยนแปลงทั้งหมดอย่างปลอดภัย"
+                : "By using the 'OMEGA LOCK' protocol you authorize this software to modify deep-level System Registry Access Control Lists (ACLs) and to disable specific Windows background services (sppsvc). The developer (KIDz) provides this tool 'AS IS' without warranties. You assume all responsibility for system modifications. A built-in 'Restore Factory Defaults' function reverts every change safely.";
+
+            TxtDMCATitle.Text = isThai ? "3. ประกาศลิขสิทธิ์ (DMCA)" : "3. DMCA & Copyright Notice";
+            TxtDMCABody.Text = isThai
+                ? "ซอฟต์แวร์นี้เป็นเครื่องมืออิสระที่พัฒนาโดย KIDz ไม่มีส่วนเกี่ยวข้อง ไม่ได้รับการรับรอง และไม่ได้รับการสนับสนุนจาก Microsoft Corporation เครื่องหมายการค้าทั้งหมดเป็นทรัพย์สินของเจ้าของที่เกี่ยวข้อง เครื่องมือนี้สร้างขึ้นเพื่อปรับแต่งเดสก์ท็อปและจัดการการแจ้งเตือนส่วนบุคคลเท่านั้น หากพบเนื้อหาที่ละเมิดลิขสิทธิ์ โปรดติดต่อผู้พัฒนาเพื่อให้นำออกตามกระบวนการของ DMCA"
+                : "This software is an independent utility developed by KIDz and is not affiliated with, endorsed by, or sponsored by Microsoft Corporation. All trademarks are the property of their respective owners. This tool is intended for personal desktop personalization and notification management. To report copyright infringement, contact the developer for DMCA takedown processing.";
+
+            TxtEULATitle.Text = isThai ? "4. ข้อตกลงสิทธิ์การใช้งาน (EULA)" : "4. End User License Agreement";
+            TxtEULABody.Text = isThai
+                ? "ใบอนุญาตนี้ให้สิทธิ์คุณติดตั้งและใช้งานซอฟต์แวร์เพื่อใช้งานส่วนตัวบนเครื่องของคุณ ห้ามทำวิศวกรรมย้อนกลับ ห้ามขายต่อ และห้ามนำไปรวมกับซอฟต์แวร์ละเมิดลิขสิทธิ์ ผู้พัฒนาขอสงวนสิทธิ์ที่จะอัปเดต ยุติการให้บริการ หรือเปลี่ยนแปลงข้อกำหนดได้ทุกเมื่อ"
+                : "This license grants you the right to install and use the software for personal use on your machine. Reverse-engineering, resale, and bundling with pirated software are prohibited. The developer reserves the right to update, discontinue, or change terms at any time.";
+
+            // Settings
+            TxtSetHead.Text = isThai ? "ตั้งค่า" : "Settings";
+            TxtSetSub.Text = isThai ? "การตั้งค่าและข้อมูลเกี่ยวกับเวอร์ชันนี้" : "Preferences and information about this build.";
+            TxtSetLangH.Text = isThai ? "ภาษา" : "Language";
+            BtnLang2.Content = isThai ? "🌐  สลับ EN / TH" : "🌐  Toggle EN / TH";
+            TxtSetConfirmH.Text = isThai ? "การยืนยัน" : "Confirmations";
+            ChkConfirm.Content = isThai ? "ถามก่อนทำคำสั่งที่อันตราย" : "Ask before destructive operations";
+            ChkAutoExplorer.Content = isThai ? "รีเฟรช Explorer อัตโนมัติหลังทุกคำสั่ง" : "Auto-refresh Explorer after each action";
+            TxtSetAboutH.Text = isThai ? "เกี่ยวกับ" : "About";
+            TxtSetAbout.Text = isThai
+                ? "KIDz AEGIS · TITAN EDITION เวอร์ชัน 2.1.0 — ยูทิลิตี้อิสระ ไม่มีส่วนเกี่ยวข้องกับ Microsoft Corporation"
+                : "KIDz AEGIS · TITAN EDITION v2.1.0 — independent system utility. Not affiliated with Microsoft Corporation.";
+        }
+
+        // ============================================================
+        // Window chrome
+        // ============================================================
+        private void DragWindow(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton == MouseButton.Left) DragMove();
+        }
+        private void MinimizeApp_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+        private void MaximizeApp_Click(object sender, RoutedEventArgs e) =>
+            WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+        private void CloseApp_Click(object sender, RoutedEventArgs e) => Application.Current.Shutdown();
+    }
+
+    public class LogEntry
+    {
+        public string Icon { get; set; } = "";
+        public string Title { get; set; } = "";
+        public string Detail { get; set; } = "";
+        public string Time { get; set; } = "";
+    }
+}
